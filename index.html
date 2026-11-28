@@ -159,7 +159,26 @@
   .pad:active,.pad.active{background:rgba(34,211,238,.22); border-color:rgba(94,234,212,.6)}
   .pad.boost{color:#fde68a; border-color:rgba(252,211,77,.3); font-size:22px}
   .pad.boost:active,.pad.boost.active{background:rgba(252,211,77,.2); border-color:rgba(252,211,77,.7)}
+  .pad.brake{color:#fda4af; border-color:rgba(251,113,133,.3); font-size:22px}
+  .pad.brake:active,.pad.brake.active{background:rgba(251,113,133,.22); border-color:rgba(251,113,133,.75)}
   @media (hover:hover) and (pointer:fine){ .touch{display:none} }
+
+  /* ---------- pedal indicators (gas / brake) ---------- */
+  #pedals{
+    position:absolute; left:50%; bottom:calc(14px + env(safe-area-inset-bottom));
+    transform:translateX(-50%); z-index:5; display:flex; gap:8px; pointer-events:none;
+  }
+  .pedal{
+    padding:5px 14px; border-radius:999px; font-size:11px; font-weight:800; letter-spacing:.5px;
+    color:#64748b; background:rgba(9,15,25,.55); border:1px solid rgba(148,163,184,.16);
+    backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px);
+    transition:all .12s ease;
+  }
+  .pedal.gas.on{color:#052e2b; background:linear-gradient(180deg,#7ff0e0,#22d3ee); border-color:transparent;
+    box-shadow:0 0 18px -4px #22d3ee}
+  .pedal.brake.on{color:#2b0508; background:linear-gradient(180deg,#fda4af,#fb7185); border-color:transparent;
+    box-shadow:0 0 18px -4px #fb7185}
+  @media (hover:hover) and (pointer:fine){ #pedals{bottom:16px} }
 
   .toast{
     position:absolute; left:50%; top:22%; transform:translate(-50%,-8px); z-index:5;
@@ -213,7 +232,7 @@
         </div>
 
         <button class="btn" id="startBtn" type="button">شروع بازی</button>
-        <p class="hint">در موبایل انگشتت را روی جاده بکش یا از دکمه‌های پایین صفحه استفاده کن.<br>رکوردت در همین مرورگر ذخیره می‌شود.</p>
+        <p class="hint">🎵 موسیقی پس‌زمینه و صدای موتور هنگام بازی پخش می‌شود (کلید <kbd>M</kbd> برای بی‌صدا).<br>در موبایل انگشتت را روی جاده بکش یا از دکمه‌های پایین صفحه استفاده کن.<br>رکوردت در همین مرورگر ذخیره می‌شود.</p>
       </div>
     </div>
 
@@ -251,7 +270,13 @@
       <div class="pad" id="btnRight" role="button" aria-label="راست">▶</div>
     </div>
     <div class="touch right">
+      <div class="pad brake" id="btnBrake" role="button" aria-label="ترمز">🛑</div>
       <div class="pad boost" id="btnBoost" role="button" aria-label="گاز">⚡</div>
+    </div>
+
+    <div id="pedals" aria-hidden="true">
+      <span class="pedal gas" id="pedalGas">گاز ⚡</span>
+      <span class="pedal brake" id="pedalBrake">ترمز 🛑</span>
     </div>
   </div>
 </div>
@@ -319,15 +344,44 @@
   /* ------------------------------------------------------------------ */
   const Sound = {
     ctx: null,
+    master: null, musicBus: null, sfxBus: null,
     muted: store.get(KEY.muted, '0') === '1',
+    // --- background music (procedural synthwave loop, no audio files) ---
+    musicTimer: null, musicStep: 0, nextNote: 0, bpm: 118, intensity: 0.35,
+    // --- engine / wind / brake continuous nodes ---
+    eng: null,
     ensure() {
       if (!this.ctx) {
         const AC = window.AudioContext || window.webkitAudioContext;
         if (!AC) return null;
         try { this.ctx = new AC(); } catch (e) { return null; }
+        // master -> compressor -> destination ; music & sfx on separate buses
+        const comp = this.ctx.createDynamicsCompressor();
+        comp.threshold.value = -18; comp.ratio.value = 6;
+        comp.connect(this.ctx.destination);
+        this.master = this.ctx.createGain();
+        this.master.gain.value = this.muted ? 0 : 0.9;
+        this.master.connect(comp);
+        this.musicBus = this.ctx.createGain();
+        this.musicBus.gain.value = 0.5;
+        this.musicBus.connect(this.master);
+        this.sfxBus = this.ctx.createGain();
+        this.sfxBus.gain.value = 1;
+        this.sfxBus.connect(this.master);
+        // gentle echo for the arpeggio
+        this.echo = this.ctx.createDelay(1);
+        this.echo.delayTime.value = (60 / this.bpm) * 0.75;
+        const fb = this.ctx.createGain(); fb.gain.value = 0.32;
+        const wet = this.ctx.createGain(); wet.gain.value = 0.35;
+        this.echo.connect(fb); fb.connect(this.echo);
+        this.echo.connect(wet); wet.connect(this.musicBus);
       }
       if (this.ctx.state === 'suspended') this.ctx.resume();
       return this.ctx;
+    },
+    applyMute() {
+      if (!this.ctx || !this.master) return;
+      this.master.gain.setTargetAtTime(this.muted ? 0 : 0.9, this.ctx.currentTime, 0.03);
     },
     tone(freq, dur, type, vol, slideTo) {
       if (this.muted) return;
@@ -340,8 +394,15 @@
       g.gain.setValueAtTime(0.0001, t);
       g.gain.exponentialRampToValueAtTime(vol || 0.06, t + 0.012);
       g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-      o.connect(g).connect(ac.destination);
+      o.connect(g).connect(this.sfxBus || ac.destination);
       o.start(t); o.stop(t + dur + 0.03);
+    },
+    noiseBuf(dur) {
+      const ac = this.ctx;
+      const buf = ac.createBuffer(1, Math.max(1, Math.floor(ac.sampleRate * dur)), ac.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+      return buf;
     },
     coin() {
       this.tone(880, 0.09, 'triangle', 0.06, 1180);
@@ -361,11 +422,178 @@
       const g = ac.createGain();
       g.gain.setValueAtTime(0.45, t);
       g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-      src.connect(f).connect(g).connect(ac.destination);
+      src.connect(f).connect(g).connect(this.sfxBus || ac.destination);
       src.start(t);
     },
     start() { this.tone(480, 0.12, 'square', 0.045, 760); },
-    ui() { this.tone(440, 0.06, 'sine', 0.035); }
+    ui() { this.tone(440, 0.06, 'sine', 0.035); },
+
+    /* ---------------- background music ---------------- */
+    // Am – F – C – G  (one bar each, 16th-note steps)
+    chords: [
+      { root: 55.00,  tones: [220.00, 261.63, 329.63] },  // Am
+      { root: 43.65,  tones: [174.61, 220.00, 261.63] },  // F
+      { root: 65.41,  tones: [196.00, 261.63, 329.63] },  // C  (G in bass feel via root*1.5 feel kept simple)
+      { root: 49.00,  tones: [196.00, 246.94, 293.66] }   // G
+    ],
+    startMusic() {
+      const ac = this.ensure(); if (!ac || this.musicTimer) return;
+      this.musicStep = 0;
+      this.nextNote = ac.currentTime + 0.08;
+      const tick = () => {
+        if (!this.ctx) return;
+        const spb = 60 / this.bpm / 4; // 16th note
+        while (this.nextNote < ac.currentTime + 0.14) {
+          this.scheduleStep(this.musicStep, this.nextNote);
+          this.nextNote += spb;
+          this.musicStep = (this.musicStep + 1) % 64; // 4 bars
+        }
+      };
+      tick();
+      this.musicTimer = setInterval(tick, 30);
+    },
+    stopMusic() {
+      if (this.musicTimer) { clearInterval(this.musicTimer); this.musicTimer = null; }
+    },
+    setIntensity(v) { this.intensity = clamp(v, 0, 1); },
+    scheduleStep(step, t) {
+      const ac = this.ctx, bar = (step / 16) | 0, s = step % 16;
+      const ch = this.chords[bar];
+      const inten = this.intensity;
+      const drumsOn = inten > 0.25;
+      // drums
+      if (drumsOn) {
+        if (s % 4 === 0) this.kick(t);
+        if (s === 4 || s === 12) this.snare(t);
+        if (s % 2 === 0) this.hat(t, s === 14, 0.05 + inten * 0.05);
+      }
+      // bass: driving 8ths with octave pop
+      if (s % 2 === 0) {
+        const oct = (s === 6 || s === 14) ? 2 : 1;
+        this.bass(t, ch.root * oct, 0.16, 0.10 + inten * 0.08);
+      }
+      // arpeggio: 16ths up-down over chord tones (2 octaves up)
+      if (inten > 0.15) {
+        const seq = [0, 1, 2, 1, 0, 1, 2, 1, 0, 1, 2, 1, 2, 1, 2, 1];
+        const f = ch.tones[seq[s]] * 2;
+        this.pluck(t, f, 0.028 + inten * 0.035);
+      }
+      // pad at bar start
+      if (s === 0) this.pad(t, ch.tones, (60 / this.bpm) * 4);
+    },
+    kick(t) {
+      const ac = this.ctx, o = ac.createOscillator(), g = ac.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(150, t);
+      o.frequency.exponentialRampToValueAtTime(42, t + 0.11);
+      g.gain.setValueAtTime(0.5, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+      o.connect(g).connect(this.musicBus);
+      o.start(t); o.stop(t + 0.16);
+    },
+    hat(t, open, vol) {
+      const ac = this.ctx, src = ac.createBufferSource();
+      src.buffer = this.noiseBuf(open ? 0.18 : 0.05);
+      const f = ac.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = 7500;
+      const g = ac.createGain();
+      g.gain.setValueAtTime(vol || 0.06, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + (open ? 0.16 : 0.045));
+      src.connect(f).connect(g).connect(this.musicBus);
+      src.start(t); src.stop(t + 0.2);
+    },
+    snare(t) {
+      const ac = this.ctx, src = ac.createBufferSource();
+      src.buffer = this.noiseBuf(0.14);
+      const f = ac.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 1900; f.Q.value = 0.8;
+      const g = ac.createGain();
+      g.gain.setValueAtTime(0.16, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.13);
+      src.connect(f).connect(g).connect(this.musicBus);
+      src.start(t); src.stop(t + 0.16);
+    },
+    bass(t, freq, dur, vol) {
+      const ac = this.ctx, o = ac.createOscillator(), g = ac.createGain(), f = ac.createBiquadFilter();
+      o.type = 'sawtooth'; o.frequency.value = freq;
+      f.type = 'lowpass'; f.frequency.value = 320 + this.intensity * 500; f.Q.value = 4;
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(vol, t + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      o.connect(f).connect(g).connect(this.musicBus);
+      o.start(t); o.stop(t + dur + 0.02);
+    },
+    pluck(t, freq, vol) {
+      const ac = this.ctx, o = ac.createOscillator(), g = ac.createGain();
+      o.type = 'triangle'; o.frequency.value = freq;
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(vol, t + 0.008);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+      o.connect(g);
+      g.connect(this.musicBus);
+      if (this.echo) g.connect(this.echo);
+      o.start(t); o.stop(t + 0.2);
+    },
+    pad(t, freqs, dur) {
+      const ac = this.ctx;
+      for (const fq of freqs) {
+        for (const det of [-6, 6]) {
+          const o = ac.createOscillator(), g = ac.createGain(), f = ac.createBiquadFilter();
+          o.type = 'sawtooth'; o.frequency.value = fq; o.detune.value = det;
+          f.type = 'lowpass'; f.frequency.value = 900;
+          g.gain.setValueAtTime(0.0001, t);
+          g.gain.linearRampToValueAtTime(0.028, t + dur * 0.35);
+          g.gain.linearRampToValueAtTime(0.0001, t + dur);
+          o.connect(f).connect(g).connect(this.musicBus);
+          o.start(t); o.stop(t + dur + 0.05);
+        }
+      }
+    },
+
+    /* ---------------- engine / wind / brake ---------------- */
+    startEngine() {
+      const ac = this.ensure(); if (!ac || this.eng) return;
+      const o1 = ac.createOscillator(); o1.type = 'sawtooth'; o1.frequency.value = 70;
+      const o2 = ac.createOscillator(); o2.type = 'square'; o2.frequency.value = 35;
+      const f = ac.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 500; f.Q.value = 2;
+      const g = ac.createGain(); g.gain.value = 0;
+      o1.connect(f); o2.connect(f); f.connect(g).connect(this.sfxBus);
+      o1.start(); o2.start();
+      // wind noise (looped buffer)
+      const windSrc = ac.createBufferSource(); windSrc.buffer = this.noiseBuf(2); windSrc.loop = true;
+      const wf = ac.createBiquadFilter(); wf.type = 'bandpass'; wf.frequency.value = 700; wf.Q.value = 0.6;
+      const wg = ac.createGain(); wg.gain.value = 0;
+      windSrc.connect(wf).connect(wg).connect(this.sfxBus); windSrc.start();
+      // brake squeal
+      const sq = ac.createOscillator(); sq.type = 'sine'; sq.frequency.value = 3200;
+      const sqg = ac.createGain(); sqg.gain.value = 0;
+      sq.connect(sqg).connect(this.sfxBus); sq.start();
+      this.eng = { o1, o2, f, g, wf, wg, windSrc, sq, sqg };
+    },
+    updateEngine(ratio, boosting, braking) {
+      if (!this.eng || !this.ctx) return;
+      const t = this.ctx.currentTime, e = this.eng;
+      const rev = boosting ? 1.25 : 1;
+      const freq = (58 + ratio * 150) * rev;
+      e.o1.frequency.setTargetAtTime(freq, t, 0.06);
+      e.o2.frequency.setTargetAtTime(freq * 0.5, t, 0.06);
+      e.f.frequency.setTargetAtTime(420 + ratio * 1100 + (boosting ? 500 : 0), t, 0.08);
+      e.g.gain.setTargetAtTime(0.035 + ratio * 0.045 + (boosting ? 0.02 : 0), t, 0.08);
+      e.wg.gain.setTargetAtTime(ratio * ratio * 0.11, t, 0.1);
+      e.wf.frequency.setTargetAtTime(500 + ratio * 900, t, 0.1);
+      const squeal = braking && ratio > 0.35;
+      e.sqg.gain.setTargetAtTime(squeal ? 0.012 + ratio * 0.012 : 0, t, 0.05);
+      if (squeal) e.sq.frequency.setTargetAtTime(2600 + ratio * 1400 + Math.sin(t * 40) * 120, t, 0.03);
+    },
+    stopEngine() {
+      if (!this.eng) return;
+      const e = this.eng; this.eng = null;
+      const t = this.ctx ? this.ctx.currentTime : 0;
+      try {
+        e.g.gain.setTargetAtTime(0, t, 0.05);
+        e.wg.gain.setTargetAtTime(0, t, 0.05);
+        e.sqg.gain.setTargetAtTime(0, t, 0.05);
+        setTimeout(() => { try { e.o1.stop(); e.o2.stop(); e.windSrc.stop(); e.sq.stop(); } catch (err) {} }, 400);
+      } catch (err) {}
+    }
   };
 
   /* ------------------------------------------------------------------ */
@@ -389,6 +617,8 @@
   const pauseBtn     = document.getElementById('pauseBtn');
   const muteBtn      = document.getElementById('muteBtn');
   const toast        = document.getElementById('toast');
+  const pedalGas     = document.getElementById('pedalGas');
+  const pedalBrake   = document.getElementById('pedalBrake');
 
   /* ------------------------------------------------------------------ */
   /* state                                                               */
@@ -408,7 +638,8 @@
   let wreck = null, flash = 0;
 
   let left = false, right = false, boostKey = false, brakeKey = false;
-  let pointerTarget = null, dragId = null, boostTouch = false;
+  let pointerTarget = null, dragId = null, boostTouch = false, brakeTouch = false;
+  let brakeSmokeAcc = 0;
 
   const player = { x: 0, y: 0, prevX: 0, w: 0, h: 0, tilt: 0, color: '#2dd4bf' };
   const enemies = [];
@@ -500,7 +731,7 @@
     player.tilt = 0;
     pointerTarget = null;
     left = right = boostKey = brakeKey = false;
-    boostTouch = false;
+    boostTouch = false; brakeTouch = false; brakeSmokeAcc = 0;
     speed = baseSpeed() * 0.75;
     newRecord = false;
     wreck = null; flash = 0;
@@ -514,6 +745,9 @@
   function startGame() {
     Sound.ensure();
     Sound.start();
+    Sound.startMusic();
+    Sound.setIntensity(0.45);
+    Sound.startEngine();
     reset();
     mode = 'playing';
     hide(startScreen); hide(overScreen); hide(pauseScreen);
@@ -528,6 +762,8 @@
     mode = 'paused';
     show(pauseScreen);
     pauseBtn.textContent = '▶';
+    Sound.stopMusic();
+    Sound.stopEngine();
     Sound.ui();
   }
 
@@ -537,6 +773,8 @@
     hide(pauseScreen);
     pauseBtn.textContent = '⏸';
     lastT = performance.now();
+    Sound.startMusic();
+    Sound.startEngine();
     Sound.ui();
   }
 
@@ -550,8 +788,12 @@
     player.x = roadX + roadW / 2;
     player.prevX = player.x;
     player.tilt = 0;
+    Sound.stopEngine();
+    Sound.setIntensity(0.25);
+    if (Sound.ctx) Sound.startMusic(); // keep a quiet menu loop after first play
     refreshMenu();
     paintHud(true);
+    paintPedals();
     pauseBtn.textContent = '⏸';
   }
 
@@ -569,6 +811,8 @@
     shake = Math.min(30, 18 * unit);
     flash = 1;
     Sound.crash();
+    Sound.stopEngine();
+    Sound.setIntensity(0.2);
     explode(player.x, player.y);
     wreck = { x: player.x, y: player.y, w: player.w, h: player.h,
               color: '#475569', tilt: rand(-0.45, 0.45) };
@@ -705,10 +949,36 @@
   /* ------------------------------------------------------------------ */
   function update(dt) {
     const diff = clamp(distance / 28000, 0, 1);            // 0 → 1 over the run
-    const target = baseSpeed() * (1 + diff * 0.62) *
-                   (boostKey || boostTouch ? 1.45 : 1) *
-                   (brakeKey ? 0.62 : 1);
-    speed += (target - speed) * (1 - Math.exp(-dt * 2.6));
+    const gas = boostKey || boostTouch;
+    const brake = brakeKey || brakeTouch;
+    // gas: strong top speed, progressive pull. brake: much stronger, snappy stop.
+    const cruise = baseSpeed() * (1 + diff * 0.62);
+    const target = brake ? cruise * 0.42 : (gas ? cruise * 1.52 : cruise);
+    // separate response rates: brake fast, gas gradual, coast gentle drag
+    const rate = brake ? 6.5 : (gas ? 2.4 : 1.35);
+    speed += (target - speed) * (1 - Math.exp(-dt * rate));
+
+    const speedRatio = clamp(speed / (baseSpeed() * 1.62), 0, 1);
+    Sound.updateEngine(speedRatio, gas && !brake, brake && speedRatio > 0.3);
+    Sound.setIntensity(0.45 + diff * 0.45 + (gas ? 0.1 : 0));
+
+    // brake dust / tyre smoke when braking hard at speed
+    if (brake && speedRatio > 0.45) {
+      brakeSmokeAcc += dt * 40;
+      while (brakeSmokeAcc > 1) {
+        brakeSmokeAcc -= 1;
+        for (const sx of [-1, 1]) {
+          particles.push({
+            x: player.x + sx * carW * 0.32 + rand(-3, 3),
+            y: player.y + carH * 0.42,
+            vx: rand(-25, 25) * unit, vy: rand(30, 90) * unit,
+            life: rand(0.35, 0.7), max: 0.7,
+            size: rand(5, 11) * unit, color: '#94a3b8', kind: 'smoke', drag: 1.4
+          });
+        }
+      }
+    }
+    paintPedals();
 
     // ----- steering -----
     const minX = roadX + carW / 2 + 9;
@@ -809,6 +1079,14 @@
     }
     const b = fmt(best);
     if (force || elBest.textContent !== b) elBest.textContent = b;
+  }
+
+  function paintPedals() {
+    if (!pedalGas || !pedalBrake) return;
+    const gas = (boostKey || boostTouch) && mode === 'playing';
+    const brake = (brakeKey || brakeTouch) && mode === 'playing';
+    pedalGas.classList.toggle('on', gas);
+    pedalBrake.classList.toggle('on', brake);
   }
 
   /* ------------------------------------------------------------------ */
@@ -1029,13 +1307,18 @@
     rr(ctx, w * 0.19, -h * 0.5 + w * 0.05, w * 0.2, h * 0.032, w * 0.016); ctx.fill();
     ctx.restore();
 
-    // taillights
+    // taillights — bright red light-bar while braking, cyan glow while boosting
+    const braking = isPlayer && (brakeKey || brakeTouch) && mode === 'playing';
+    const boosting = isPlayer && (boostKey || boostTouch) && mode === 'playing';
     ctx.save();
-    ctx.shadowColor = 'rgba(248,113,113,0.95)';
-    ctx.shadowBlur = (isPlayer && (boostKey || boostTouch) ? w * 0.8 : w * 0.4);
-    ctx.fillStyle = '#fb7185';
+    ctx.shadowColor = braking ? 'rgba(255,45,85,1)' : 'rgba(248,113,113,0.95)';
+    ctx.shadowBlur = braking ? w * 1.1 : (boosting ? w * 0.8 : w * 0.4);
+    ctx.fillStyle = braking ? '#ff2d55' : '#fb7185';
     rr(ctx, -w * 0.39, h * 0.5 - h * 0.075, w * 0.2, h * 0.03, w * 0.015); ctx.fill();
     rr(ctx, w * 0.19, h * 0.5 - h * 0.075, w * 0.2, h * 0.03, w * 0.015); ctx.fill();
+    if (braking) { // full-width brake light bar
+      rr(ctx, -w * 0.39, h * 0.5 - h * 0.075, w * 0.78, h * 0.03, w * 0.015); ctx.fill();
+    }
     ctx.restore();
 
     // soft body highlight along the left flank
@@ -1160,14 +1443,36 @@
   }
 
   function drawBoostGlow() {
-    if (!((boostKey || boostTouch) && mode === 'playing')) return;
+    const gas = (boostKey || boostTouch) && mode === 'playing';
+    const brake = (brakeKey || brakeTouch) && mode === 'playing';
+    if (!gas && !brake) return;
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
     const g = ctx.createLinearGradient(0, H, 0, H * 0.45);
-    g.addColorStop(0, 'rgba(34,211,238,0.14)');
-    g.addColorStop(1, 'rgba(34,211,238,0)');
+    g.addColorStop(0, gas ? 'rgba(34,211,238,0.14)' : 'rgba(251,113,133,0.10)');
+    g.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = g;
     ctx.fillRect(0, H * 0.45, W, H * 0.55);
+    ctx.restore();
+  }
+
+  function drawSpeedLines() {
+    if (!((boostKey || boostTouch) && mode === 'playing')) return;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.strokeStyle = 'rgba(165,243,252,0.35)';
+    ctx.lineWidth = Math.max(1, 2 * unit);
+    ctx.lineCap = 'round';
+    const n = 7;
+    for (let i = 0; i < n; i++) {
+      const x = roadX + Math.random() * roadW;
+      const y = Math.random() * H;
+      const len = (60 + Math.random() * 130) * unit;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x, y + len);
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
@@ -1191,6 +1496,7 @@
     drawNitro();
     drawParticles();
     drawBoostGlow();
+    drawSpeedLines();
 
     if (flash > 0.01) {
       ctx.save();
@@ -1225,8 +1531,12 @@
       updateParticles(dt);
       if (flash > 0) flash = Math.max(0, flash - dt * 2.4);
       if (shake > 0) shake = Math.max(0, shake - dt * 60);
+      paintPedals();
     } else if (mode === 'ready') {
       updateIdle(dt);
+      paintPedals();
+    } else if (mode === 'paused') {
+      paintPedals();
     }
 
     draw();
@@ -1307,6 +1617,7 @@
   holdPad(document.getElementById('btnLeft'), () => { left = true; pointerTarget = null; }, () => { left = false; });
   holdPad(document.getElementById('btnRight'), () => { right = true; pointerTarget = null; }, () => { right = false; });
   holdPad(document.getElementById('btnBoost'), () => { boostTouch = true; }, () => { boostTouch = false; });
+  holdPad(document.getElementById('btnBrake'), () => { brakeTouch = true; }, () => { brakeTouch = false; });
 
   /* ------------------------------------------------------------------ */
   /* buttons                                                             */
@@ -1314,6 +1625,7 @@
   function toggleMute() {
     Sound.muted = !Sound.muted;
     store.set(KEY.muted, Sound.muted ? '1' : '0');
+    Sound.applyMute();
     paintMute();
     if (!Sound.muted) Sound.ui();
   }
@@ -1356,6 +1668,7 @@
   resize();
   refreshMenu();
   paintMute();
+  paintPedals();
   player.x = roadX + roadW / 2;
   player.prevX = player.x;
   speed = baseSpeed() * 0.75;
